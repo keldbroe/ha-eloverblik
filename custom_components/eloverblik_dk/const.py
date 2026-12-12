@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 DOMAIN = "eloverblik_dk"
 NAME = "ElOverblik (DK)"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 ATTRIBUTION = "Energinet ElOverblik / DataHub"
 ISSUE_URL = "https://github.com/keldbroe/ha-eloverblik/issues"
 DOCS_URL = "https://github.com/keldbroe/ha-eloverblik"
@@ -50,6 +50,17 @@ RATE_LIMIT_WINDOW_SLACK_SECONDS = 1.0
 
 # Trailing window re-read on later polls so late DataHub deliveries are picked up.
 TRAILING_REFRESH_DAYS = 14
+
+# When ElOverblik does not send Retry-After, the next tries wait 60 seconds,
+# then 5 minutes, then 10 minutes. The last step repeats until a fetch works.
+RETRY_BACKOFF_SECONDS = (60.0, 300.0, 600.0)
+
+# Keys in ``.storage/eloverblik_dk.<entry_id>``. ``covered_from`` is the
+# original marker. ``year`` and ``points`` were added in 0.3.3. Older files
+# that only have ``covered_from`` still load.
+STORAGE_COVERED_FROM = "covered_from"
+STORAGE_YEAR = "year"
+STORAGE_POINTS = "points"
 
 # DataHub ``typeOfMP`` codes, grouped by what they measure.
 # Grid consumption: E17 consumption point, D07 consumption from grid,

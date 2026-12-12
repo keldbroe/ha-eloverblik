@@ -19,8 +19,10 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api import MeteringPoint
 from .const import ATTRIBUTION, DOMAIN
 from .coordinator import ElOverblikCoordinator, ElOverblikData, PointState
+from .helpers import selected_points
 from .statistics import UsageSummary
 
 _KIND = {
@@ -122,17 +124,17 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create one device of sensors for each selected metering point."""
+    """Create one device of sensors for each selected metering point.
+
+    Sensors are created from the saved selection, not from coordinator data.
+    A restart can then show the last stored values before ElOverblik answers.
+    """
     coordinator: ElOverblikCoordinator = entry.runtime_data.coordinator
-    entities: list[ElOverblikSensor] = []
-    data = coordinator.data
-    if data is None:
-        return
-    for point_id in data.points:
-        entities.extend(
-            ElOverblikSensor(coordinator, point_id, description, reader)
-            for description, reader in _SENSOR_TYPES
-        )
+    entities = [
+        ElOverblikSensor(coordinator, point, description, reader)
+        for point in selected_points(entry)
+        for description, reader in _SENSOR_TYPES
+    ]
     async_add_entities(entities)
 
 
@@ -145,17 +147,16 @@ class ElOverblikSensor(CoordinatorEntity[ElOverblikCoordinator], SensorEntity):
     def __init__(
         self,
         coordinator: ElOverblikCoordinator,
-        point_id: str,
+        point: MeteringPoint,
         description: SensorEntityDescription,
         reader: Callable[[UsageSummary], Any],
     ) -> None:
         """Bind the sensor to one metering point and one description."""
         super().__init__(coordinator)
         self.entity_description = description
-        self._point_id = point_id
+        self._point_id = point.metering_point_id
         self._reader = reader
-        self._attr_unique_id = f"{point_id}_{description.key}"
-        point = self._state.point
+        self._attr_unique_id = f"{point.metering_point_id}_{description.key}"
         kind = _KIND.get(point.direction, point.direction)
         if point.direction == "other":
             kind = f"{kind} ({point.type_of_mp})"
@@ -166,12 +167,12 @@ class ElOverblikSensor(CoordinatorEntity[ElOverblikCoordinator], SensorEntity):
         ):
             self._attr_icon = "mdi:solar-power"
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, point_id)},
+            identifiers={(DOMAIN, self._point_id)},
             name=f"{point.address} · {kind}",
             manufacturer="Energinet",
             model=f"{_MODEL.get(point.direction, 'Metering point')} "
             f"({point.type_of_mp})",
-            serial_number=point_id,
+            serial_number=self._point_id,
             configuration_url="https://eloverblik.dk/welcome",
         )
 
