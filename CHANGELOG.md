@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+### Faster
+
+- **Home Assistant no longer waits for ElOverblik during startup.** The integration finishes in under a second. The first download runs in the background and is cancelled if the entry is reloaded or removed.
+- **The current year is kept on disk.** Readings from 1 January, together with the latest sensor values, are stored in `.storage/eloverblik_dk.<entry_id>` next to the statistics marker. A restart shows those values immediately and only downloads the last 14 days. At the new year, the year is fetched from 1 January again. An existing installation without the year cache loads as before and gains it on the next successful download.
+
+### Fixed
+
+- An invalid refresh token during the background download still opens reauthentication, once.
+- A rate limit or an API error keeps the saved sensor values. The next try uses `Retry-After` when ElOverblik sends it, otherwise 60 seconds, then 5 minutes, then 10 minutes. A successful download starts that sequence over. The retry is cancelled on unload.
+
 ## 0.3.2
 
 ### Changed

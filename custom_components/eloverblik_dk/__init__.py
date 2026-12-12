@@ -74,10 +74,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         time_zone=ha_time_zone(hass),
     )
     coordinator = ElOverblikCoordinator(hass, entry, client)
-    await coordinator.async_config_entry_first_refresh()
+    # Local storage only. The Customer API is not contacted here, so a restart
+    # does not hold Home Assistant until DataHub has answered.
+    await coordinator.async_load_cache()
     entry.runtime_data = ElOverblikRuntime(client=client, coordinator=coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_refresh(),
+        f"{DOMAIN} initial refresh",
+    )
     _LOGGER.debug("ElOverblik entry %s is ready", entry.entry_id)
     return True
 

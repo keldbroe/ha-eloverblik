@@ -11,6 +11,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.eloverblik_dk.api import (
+    ElOverblikApiError,
     ElOverblikAuthError,
     ElOverblikRateLimitError,
     EnergyReading,
@@ -25,7 +26,10 @@ from custom_components.eloverblik_dk.const import (
     DOMAIN,
     earliest_history_date,
 )
-from custom_components.eloverblik_dk.coordinator import ElOverblikCoordinator
+from custom_components.eloverblik_dk.coordinator import (
+    ElOverblikCoordinator,
+    storage_key,
+)
 from custom_components.eloverblik_dk.statistics import (
     StatisticLookupError,
     request_statistic_rebuild,
@@ -315,7 +319,7 @@ async def test_without_statistics_only_the_year_is_fetched(
 async def test_restart_does_not_download_the_history_again(
     hass, coordinator_entry, frozen_clock, recorder_stub
 ) -> None:
-    """The backfill marker survives a restart, so only the year is fetched."""
+    """The backfill marker and the year cache survive, so only two weeks are fetched."""
     _set_options(hass, coordinator_entry, days=1825, statistics=True)
     FakeElOverblikClient.reset()
     FakeElOverblikClient.points = [POINT]
@@ -339,7 +343,8 @@ async def test_restart_does_not_download_the_history_again(
     )
     await restarted.async_refresh()
     assert restarted.last_update_success
-    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+    # The year is in the local cache, so only the trailing two weeks are fetched.
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 11, 12)
     assert recorder_stub["modes"] == ["auto", "append"]
 
 
@@ -392,6 +397,8 @@ async def test_longer_history_than_the_marker_backfills_again(
     )
     await third.async_refresh()
     assert recorder_stub["modes"][-1] == "append"
+    # The fake series is empty, so the year cache has nothing to restore and
+    # the sensor window still starts on 1 January. Statistics stay on append.
     assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
 
 
@@ -416,3 +423,347 @@ async def test_unreadable_recorder_skips_statistics_but_updates_sensors(
     assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
     summary = coordinator.data.points[POINT.metering_point_id].summary
     assert summary.day_total_kwh == pytest.approx(3.0)
+
+
+OTHER = MeteringPoint(
+    metering_point_id="571313174000000066",
+    type_of_mp="D06",
+    direction="export",
+    address="Nørregade 12, 8000 Aarhus C",
+    meter_reading_occurrence="PT1H",
+)
+
+
+def _stored(hass_storage, entry) -> dict:
+    return hass_storage[storage_key(entry.entry_id)]["data"]
+
+
+async def test_year_cache_keeps_january_and_only_refetches_two_weeks(
+    hass, coordinator_entry, frozen_clock, recorder_stub, hass_storage
+) -> None:
+    """A restart merges the trailing window into the stored year.
+
+    Statistics stay on the append path, so DataHub corrections in those two
+    weeks are still compared, and a rebuild still rewrites the long window.
+    """
+    _set_options(hass, coordinator_entry, days=180, statistics=True)
+    recorder_stub["last"] = datetime(2026, 11, 24, 10, tzinfo=UTC)
+    january = _reading(datetime(2026, 1, 15, 12, tzinfo=UTC), 4.0)
+    recent = _reading(datetime(2026, 11, 24, 10, tzinfo=UTC), 3.0)
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    FakeElOverblikClient.readings = [january, recent]
+    first = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await first.async_refresh()
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+    assert first.covered_from[POINT.metering_point_id] == date(2026, 5, 30)
+    stored = _stored(hass_storage, coordinator_entry)
+    assert stored["year"] == 2026
+    assert stored["covered_from"][POINT.metering_point_id] == "2026-05-30"
+    assert len(stored["points"][POINT.metering_point_id]["readings"]) == 2
+
+    newer = _reading(datetime(2026, 11, 25, 10, tzinfo=UTC), 1.0)
+    FakeElOverblikClient.readings = [newer]
+    restarted = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await restarted.async_refresh()
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 11, 12)
+    summary = restarted.data.points[POINT.metering_point_id].summary
+    assert summary.year_total_kwh == pytest.approx(8.0)
+    assert summary.day_total_kwh == pytest.approx(1.0)
+    assert recorder_stub["modes"] == ["auto", "append"]
+    imported = {reading.kwh for reading in recorder_stub["readings"]}
+    assert imported == {4.0, 3.0, 1.0}
+
+    request_statistic_rebuild(hass, coordinator_entry.entry_id)
+    await restarted.async_refresh()
+    assert recorder_stub["modes"][-1] == "rebuild"
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+    assert FakeElOverblikClient.calls[-1][2] == "Actual"
+
+
+async def test_year_change_fetches_the_new_year(
+    hass, coordinator_entry, frozen_clock, monkeypatch
+) -> None:
+    """A cache from last year does not satisfy the new calendar year."""
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    FakeElOverblikClient.readings = [
+        _reading(datetime(2026, 11, 24, 10, tzinfo=UTC), 3.0),
+        _reading(datetime(2027, 1, 8, 10, tzinfo=UTC), 2.0),
+    ]
+    first = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await first.async_refresh()
+
+    monkeypatch.setattr(
+        "custom_components.eloverblik_dk.coordinator.current_time",
+        lambda tz: datetime(2027, 1, 10, 12, tzinfo=tz),
+    )
+    restarted = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await restarted.async_refresh()
+    assert FakeElOverblikClient.calls[-1][0] == date(2027, 1, 1)
+    summary = restarted.data.points[POINT.metering_point_id].summary
+    assert summary.year_total_kwh == pytest.approx(2.0)
+
+
+async def test_new_metering_point_is_not_covered_by_the_year_cache(
+    hass, coordinator_entry, frozen_clock
+) -> None:
+    """Adding a point fetches from 1 January so its year is not a fragment."""
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT, OTHER]
+    FakeElOverblikClient.readings = [
+        _reading(datetime(2026, 1, 15, 12, tzinfo=UTC), 4.0)
+    ]
+    first = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await first.async_refresh()
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+
+    hass.config_entries.async_update_entry(
+        coordinator_entry,
+        data={
+            **coordinator_entry.data,
+            CONF_METERING_POINTS: [POINT.as_dict(), OTHER.as_dict()],
+        },
+    )
+    restarted = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await restarted.async_refresh()
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+    assert set(restarted.data.points) == {
+        POINT.metering_point_id,
+        OTHER.metering_point_id,
+    }
+
+
+async def test_old_storage_format_loads_and_is_upgraded(
+    hass, coordinator_entry, frozen_clock, recorder_stub, hass_storage
+) -> None:
+    """A file that only has covered_from loads, and the next save adds the year."""
+    _set_options(hass, coordinator_entry, days=30, statistics=True)
+    recorder_stub["last"] = datetime(2026, 11, 24, 10, tzinfo=UTC)
+    key = storage_key(coordinator_entry.entry_id)
+    hass_storage[key] = {
+        "version": 1,
+        "data": {
+            "covered_from": {POINT.metering_point_id: "2025-06-01"},
+            "legacy_backfill": True,
+            "points": "not-a-dict",
+            "year": "2026",
+        },
+    }
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    FakeElOverblikClient.readings = [
+        _reading(datetime(2026, 11, 24, 10, tzinfo=UTC), 3.0)
+    ]
+    coordinator = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 1, 1)
+    assert recorder_stub["modes"] == ["append"]
+    stored = _stored(hass_storage, coordinator_entry)
+    assert stored["covered_from"][POINT.metering_point_id] == "2025-06-01"
+    assert stored["year"] == 2026
+    assert "legacy_backfill" not in stored
+    assert POINT.metering_point_id in stored["points"]
+    assert stored["points"][POINT.metering_point_id]["readings"]
+
+
+async def test_corrupt_year_cache_keeps_the_readings_that_parse(
+    hass, coordinator_entry, frozen_clock, hass_storage
+) -> None:
+    """Broken items are skipped. A readable reading still counts as the year."""
+    key = storage_key(coordinator_entry.entry_id)
+    hass_storage[key] = {
+        "version": 1,
+        "data": {
+            "covered_from": {
+                POINT.metering_point_id: "2026-05-30",
+                "bad": "yesterday",
+            },
+            "year": 2026,
+            "future_key": {"ok": True},
+            "points": {
+                POINT.metering_point_id: {
+                    "summary": {"day_total_kwh": "nope", "year_total_kwh": 99},
+                    "readings": [
+                        {"start": "nope", "duration": 3600, "kwh": 1},
+                        {
+                            "start": "2026-01-15T12:00:00+00:00",
+                            "duration": 3600,
+                            "kwh": 4,
+                        },
+                        {
+                            "start": "2026-11-24T10:00:00+00:00",
+                            "duration": "PT1H",
+                            "kwh": 9,
+                        },
+                    ],
+                }
+            },
+        },
+    }
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    FakeElOverblikClient.readings = [
+        _reading(datetime(2026, 11, 25, 10, tzinfo=UTC), 1.0)
+    ]
+    coordinator = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert FakeElOverblikClient.calls[-1][0] == date(2026, 11, 12)
+    summary = coordinator.data.points[POINT.metering_point_id].summary
+    assert summary.year_total_kwh == pytest.approx(5.0)
+    assert summary.day_total_kwh == pytest.approx(1.0)
+    stored = _stored(hass_storage, coordinator_entry)
+    assert "future_key" not in stored
+    assert "bad" not in stored["covered_from"]
+    assert stored["covered_from"][POINT.metering_point_id] == "2026-05-30"
+    starts = [
+        item["start"] for item in stored["points"][POINT.metering_point_id]["readings"]
+    ]
+    assert "nope" not in starts
+    assert any(start.startswith("2026-01-15") for start in starts)
+
+
+async def test_api_errors_back_off_and_keep_the_saved_snapshot(
+    hass, coordinator_entry, frozen_clock, hass_storage
+) -> None:
+    """Without Retry-After the wait grows, and a failure does not wipe storage."""
+    january = _reading(datetime(2026, 1, 15, 12, tzinfo=UTC), 4.0)
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    FakeElOverblikClient.readings = [january]
+    coordinator = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await coordinator.async_refresh()
+    snapshot = coordinator.data
+    stored_readings = _stored(hass_storage, coordinator_entry)["points"][
+        POINT.metering_point_id
+    ]["readings"]
+
+    FakeElOverblikClient.series_error = ElOverblikApiError("down")
+    await coordinator.async_refresh()
+    assert coordinator.data is snapshot
+    assert coordinator.last_exception.retry_after == pytest.approx(60)
+    await coordinator.async_refresh()
+    assert coordinator.last_exception.retry_after == pytest.approx(300)
+    await coordinator.async_refresh()
+    assert coordinator.last_exception.retry_after == pytest.approx(600)
+    await coordinator.async_refresh()
+    assert coordinator.last_exception.retry_after == pytest.approx(600)
+    assert (
+        _stored(hass_storage, coordinator_entry)["points"][POINT.metering_point_id][
+            "readings"
+        ]
+        == stored_readings
+    )
+
+    FakeElOverblikClient.series_error = ElOverblikRateLimitError("busy", retry_after=45)
+    await coordinator.async_refresh()
+    assert coordinator.data is snapshot
+    assert coordinator.last_exception.retry_after == pytest.approx(45)
+
+    FakeElOverblikClient.series_error = None
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    FakeElOverblikClient.series_error = ElOverblikApiError("down again")
+    await coordinator.async_refresh()
+    assert coordinator.last_exception.retry_after == pytest.approx(60)
+
+
+async def test_failed_refresh_schedules_retry_after_for_listeners(
+    hass, coordinator_entry, frozen_clock, monkeypatch
+) -> None:
+    """A listener makes the coordinator wait the backoff, not the 6 hour poll."""
+    scheduled: list[float] = []
+    loop = hass.loop
+    original = loop.call_at
+
+    def spy(when, callback, *args, **kwargs):
+        scheduled.append(when)
+        return original(when, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_at", spy)
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT]
+    coordinator = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    coordinator.async_add_listener(lambda: None)
+    await coordinator.async_refresh()
+    scheduled.clear()
+    FakeElOverblikClient.series_error = ElOverblikApiError("down")
+    await coordinator.async_refresh()
+    assert scheduled
+    assert scheduled[-1] - loop.time() == pytest.approx(60, abs=1.5)
+
+
+async def test_deselected_point_leaves_the_year_cache(
+    hass, coordinator_entry, frozen_clock, recorder_stub, hass_storage
+) -> None:
+    """Turning a point off drops its readings and keeps its statistics marker."""
+    _set_options(hass, coordinator_entry, days=30, statistics=True)
+    hass.config_entries.async_update_entry(
+        coordinator_entry,
+        data={
+            **coordinator_entry.data,
+            CONF_METERING_POINTS: [POINT.as_dict(), OTHER.as_dict()],
+        },
+    )
+    FakeElOverblikClient.reset()
+    FakeElOverblikClient.points = [POINT, OTHER]
+    FakeElOverblikClient.readings = [
+        _reading(datetime(2026, 11, 24, 10, tzinfo=UTC), 3.0),
+        EnergyReading(
+            OTHER.metering_point_id,
+            datetime(2026, 11, 24, 9, tzinfo=UTC),
+            timedelta(hours=1),
+            0.8,
+        ),
+    ]
+    first = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await first.async_refresh()
+    stored = _stored(hass_storage, coordinator_entry)
+    assert set(stored["points"]) == {
+        POINT.metering_point_id,
+        OTHER.metering_point_id,
+    }
+    assert set(stored["covered_from"]) == {
+        POINT.metering_point_id,
+        OTHER.metering_point_id,
+    }
+
+    hass.config_entries.async_update_entry(
+        coordinator_entry,
+        data={
+            **coordinator_entry.data,
+            CONF_METERING_POINTS: [POINT.as_dict()],
+        },
+    )
+    restarted = ElOverblikCoordinator(
+        hass, coordinator_entry, FakeElOverblikClient("token")
+    )
+    await restarted.async_load_cache()
+    stored = _stored(hass_storage, coordinator_entry)
+    assert set(stored["points"]) == {POINT.metering_point_id}
+    assert OTHER.metering_point_id in stored["covered_from"]
+    assert POINT.metering_point_id in stored["covered_from"]

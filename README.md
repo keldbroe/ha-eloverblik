@@ -49,6 +49,8 @@ Kræver Home Assistant 2025.1.0 eller nyere. Integrationen er lavet til Home Ass
 
 Når refresh-tokenet udløber, beder Home Assistant om et nyt.
 
+Opsætningen venter ikke på ElOverblik. Home Assistant bliver færdig med det samme, og den første hentning kører i baggrunden. Har integrationen hentet data før, viser sensorerne de seneste gemte værdier, indtil de nye tal er klar.
+
 #### Hvilket målepunkt skal jeg vælge?
 
 | Det du vil have i Energi-dashboardet | Typisk DataHub-type | Vises som |
@@ -83,7 +85,7 @@ Målepunkter, der allerede er valgt, sammenlignes også over den seneste måned.
 **Konfigurer** åbner en menu med **Målepunkter** (se ovenfor) og **Opdateringsinterval og statistik**:
 
 - **Opdateringsinterval:** standard 6 timer, mindst 1 time. ElOverblik-data er forsinket, så hyppigere opdatering giver ikke nyere tal og bruger bare af grænsen for kald.
-- **Statistikhistorik:** standard 180 dage (et halvt år), højst 1825 (5 år, inden for DataHubs opbevaring af de seneste fem kalenderår plus indeværende år). Det er, hvor langt tilbage statistikken skrives. Sætter du tallet op senere, hentes de ældre dage, og den akkumulerede sum skrives igen. Den første import af flere år hentes med 25 kald i minuttet, så den tager et par minutter. Det sker kun én gang: hvilken periode der er skrevet, huskes i `.storage`, så en genstart kun henter indeværende år og timerne efter den nyeste gemte. Sætter du tallet ned, bevares de timer, der allerede er gemt.
+- **Statistikhistorik:** standard 180 dage (et halvt år), højst 1825 (5 år, inden for DataHubs opbevaring af de seneste fem kalenderår plus indeværende år). Det er, hvor langt tilbage statistikken skrives. Sætter du tallet op senere, hentes de ældre dage, og den akkumulerede sum skrives igen. Den første import af flere år hentes med 25 kald i minuttet, så den tager et par minutter. Det sker kun én gang: hvilken periode der er skrevet, huskes i `.storage`. Årets aflæsninger gemmes samme sted, så en genstart kun henter de seneste 14 dage og timerne efter den nyeste gemte. Ved årsskifte hentes det nye år fra 1. januar. Sætter du tallet ned, bevares de timer, der allerede er gemt.
 - **Importér statistik til Energi-dashboardet:** slået til som standard.
 
 Sensorerne for måned og år bruger altid de data, der skal til for indeværende kalenderår, også når statistikhistorikken er kortere.
@@ -128,7 +130,7 @@ Tidsserierne hentes med aggregeringen `Actual`. DataHub leverer `PT1H` for timem
 - `GET /api/meteringpoints/meteringpoints?includeAll=false` henter de tilknyttede målepunkter, også undermålepunkter.
 - `POST /api/meterdata/gettimeseries/{from}/{to}/Actual` henter serien i målerens egen opløsning. Kaldene samles i bundter af 10 målepunkter og 31 dage. 180 dage er nogle få kald, 730 dage er 24 kald, og 1825 dage er 59 kald.
 - DataHub leverer tidsserier for de seneste fem kalenderår plus indeværende år, fra 1. januar i det første år. En tidligere start flyttes frem til den dag. En periode, der slutter før, springes over.
-- Klienten holder også et lokalt loft på 25 kald i minuttet. En import, der kræver flere, venter til næste minut, med et sekunds margen. En femårsimport på cirka 59 kald tager derfor et par minutter. HTTP 429 og 503 giver en begrænsningsfejl og forsøges ikke igen i en løkke. Sensorerne beholder de sidste gode værdier, og `Retry-After` respekteres.
+- Klienten holder også et lokalt loft på 25 kald i minuttet. En import, der kræver flere, venter til næste minut, med et sekunds margen. En femårsimport på cirka 59 kald tager derfor et par minutter. HTTP 429 og 503 giver en begrænsningsfejl og forsøges ikke igen i en løkke. Sensorerne beholder de sidste gemte værdier. Sender API'et `Retry-After`, ventes der så længe. Ellers ventes der 60 sekunder, derefter 5 minutter og derefter 10 minutter, indtil et kald lykkes.
 
 Tidsstempler fra DataHub er UTC. Døgn-, måneds- og årssummer, og "i dag", som et kald begrænses til, bruger Home Assistants tidszone, som for et dansk hjem er `Europe/Copenhagen`.
 
@@ -183,6 +185,8 @@ Home Assistant 2025.1.0 or newer is required. The integration targets Home Assis
 
 When the refresh token expires, Home Assistant opens a reauthentication flow and asks for a new one.
 
+Setup does not wait for ElOverblik. Home Assistant finishes at once, and the first download continues in the background. If the integration has downloaded data before, the sensors show the last saved values until the new ones arrive.
+
 #### Which metering point should I select?
 
 | What you want in the Energy dashboard | Typical DataHub type | Shown as |
@@ -217,7 +221,7 @@ For points that are already selected, the integration also compares the selected
 **Configure** opens a menu with **Metering points** (see above) and **Update interval and statistics**:
 
 - **Update interval:** default 6 hours, minimum 1 hour. ElOverblik data is delayed, so polling faster does not produce newer values and uses the rate limit.
-- **Statistics history:** default 180 days (half a year), maximum 1825 (5 years, inside DataHub's retention of the previous five calendar years plus the current year). This is how far back statistics are written. Raising the number later backfills the older days and rewrites the cumulative sum. The first multi-year import is paced at 25 API calls per minute, so it takes a few minutes. It happens once: which window has been written is remembered in `.storage`, so a restart only fetches the current year and the hours after the newest stored one. Lowering the number leaves hours that were already stored.
+- **Statistics history:** default 180 days (half a year), maximum 1825 (5 years, inside DataHub's retention of the previous five calendar years plus the current year). This is how far back statistics are written. Raising the number later backfills the older days and rewrites the cumulative sum. The first multi-year import is paced at 25 API calls per minute, so it takes a few minutes. It happens once: which window has been written is remembered in `.storage`. The year's readings are stored in the same place, so a restart only fetches the last 14 days and the hours after the newest stored one. At the new year, that year is fetched from 1 January. Lowering the number leaves hours that were already stored.
 - **Import Energy dashboard statistics:** on by default.
 
 The year and month sensors always use the readings needed for the current calendar year, even when the statistics history is shorter.
@@ -262,7 +266,7 @@ The time series is requested with aggregation `Actual`. DataHub returns `PT1H` f
 - `GET /api/meteringpoints/meteringpoints?includeAll=false` loads linked metering points, including child points.
 - `POST /api/meterdata/gettimeseries/{from}/{to}/Actual` loads the series at the meter's own resolution. The body is the swagger object `{"meteringPoints": {"meteringPoint": ["..."]}}`. Calls are batched at 10 metering points and 31 days. A 180-day window is several requests, 730 days is 24 requests, and 1825 days is 59 requests.
 - DataHub returns time series for the previous five calendar years plus the current year, from 1 January of that first year. The client moves an earlier start forward to that day. A range that ends before it is skipped.
-- The client also keeps a local budget of 25 Customer API calls per minute. A backfill that needs more than 25 requests waits until the next minute opens, with one extra second so the next burst is in the following window. A five-year import of about 59 requests therefore finishes across a few minutes. HTTP 429 and 503 raise a rate-limit error and are not retried in a loop. The coordinator keeps the last good sensor values and honors `Retry-After`.
+- The client also keeps a local budget of 25 Customer API calls per minute. A backfill that needs more than 25 requests waits until the next minute opens, with one extra second so the next burst is in the following window. A five-year import of about 59 requests therefore finishes across a few minutes. HTTP 429 and 503 raise a rate-limit error and are not retried in a loop. The sensors keep the last saved values. When the API sends `Retry-After`, the next try waits that long. Otherwise it waits 60 seconds, then 5 minutes, then 10 minutes, until a call succeeds.
 
 Timestamps from DataHub are UTC. Day, month, and year totals, and the "today" a request is capped at, use the time zone configured in Home Assistant, which for a Danish home is `Europe/Copenhagen`.
 

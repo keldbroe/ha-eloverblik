@@ -314,12 +314,16 @@ async def test_diagnostics_redact_the_token_and_the_household(
 async def test_removing_the_entry_deletes_the_backfill_marker(
     hass, configured_entry, hass_storage
 ) -> None:
-    """The .storage marker goes with the entry; statistics are not touched."""
-    key = f"{DOMAIN}.{configured_entry.entry_id}"
+    """The .storage file, including the year cache, goes with the entry."""
+    from custom_components.eloverblik_dk.coordinator import storage_key
+
+    key = storage_key(configured_entry.entry_id)
     hass_storage[key] = {"version": 1, "data": {"covered_from": {}}}
     await hass.config.async_set_time_zone("Europe/Copenhagen")
     assert await hass.config_entries.async_setup(configured_entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass_storage[key]["data"]["year"] == 2026
+    assert CONSUMPTION.metering_point_id in hass_storage[key]["data"]["points"]
     assert await hass.config_entries.async_remove(configured_entry.entry_id)
     await hass.async_block_till_done()
     assert key not in hass_storage
